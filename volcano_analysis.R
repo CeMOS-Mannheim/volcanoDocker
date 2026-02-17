@@ -6,28 +6,39 @@ suppressPackageStartupMessages({
   if (!require("limma")) stop("Package 'limma' is required.")
   if (!require("plotly")) stop("Package 'plotly' is required.")
   if (!require("nat")) stop("Package 'nat' is required.")
-  if (!require("argparse")) stop("Package 'argparse' is required.")
+  if (!require("optparse")) stop("Package 'optparse' is required.")
   if (!require("readr")) stop("Package 'readr' is required.")
   if (!require("EBImage")) stop("Package 'EBImage' is required.") # For connected components
 })
 
 # --- Argument Parsing ---
-parser <- argparse::ArgumentParser(description = "Perform Volcano Analysis on MSI data (Region-based)")
+option_list <- list(
+  make_option(c("-m", "--mask"), type = "character", default = NULL, help = "Path to segmentation mask (.nrrd)", metavar = "character"),
+  make_option(c("-i", "--input"), type = "character", default = NULL, help = "Input directory (.nrrd files)", metavar = "character"),
+  make_option(c("-o", "--output"), type = "character", default = NULL, help = "Output directory", metavar = "character"),
+  make_option(c("-1", "--group1"), type = "integer", default = NULL, help = "Group 1 label", metavar = "integer"),
+  make_option(c("-2", "--group2"), type = "integer", default = NULL, help = "Group 2 label", metavar = "integer"),
+  make_option(c("-a", "--alpha"), type = "double", default = 0.05, help = "Significance threshold [default %default]", metavar = "double"),
+  make_option(c("-l", "--lfc"), type = "double", default = 1.0, help = "Log2 Fold Change threshold [default %default]", metavar = "double"),
+  make_option(c("--min_regions"), type = "integer", default = 3, help = "Min regions to avoid bootstrapping [default %default]", metavar = "integer"),
+  make_option(c("--boot_n"), type = "integer", default = 3, help = "Number of bootstrap replicates if needed [default %default]", metavar = "integer"),
+  make_option(c("--boot_pixels"), type = "integer", default = 50, help = "Pixels to sample per bootstrap replicate [default %default]", metavar = "integer"),
+  make_option(c("--log2"), action = "store_true", default = FALSE, help = "Perform log2(x+1) transformation before analysis"),
+  make_option(c("--force_correlation"), action = "store_true", default = FALSE, help = "Force duplicateCorrelation even for small N"),
+  make_option(c("--perm_n"), type = "integer", default = 1000, help = "Number of permutations for P-value check [default %default]", metavar = "integer")
+)
 
-parser$add_argument("--mask", type = "character", required = TRUE, help = "Path to segmentation mask (.nrrd)")
-parser$add_argument("--input", type = "character", required = TRUE, help = "Input directory (.nrrd files)")
-parser$add_argument("--output", type = "character", required = TRUE, help = "Output directory")
-parser$add_argument("--group1", type = "integer", required = TRUE, help = "Group 1 label")
-parser$add_argument("--group2", type = "integer", required = TRUE, help = "Group 2 label")
-parser$add_argument("--alpha", type = "double", default = 0.05, help = "Significance threshold (default: 0.05)")
-parser$add_argument("--lfc", type = "double", default = 1.0, help = "Log2 Fold Change threshold (default: 1.0)")
-# New arguments for statistics
-parser$add_argument("--min_regions", type = "integer", default = 3, help = "Min regions to avoid bootstrapping (default: 3)")
-parser$add_argument("--boot_n", type = "integer", default = 3, help = "Number of bootstrap replicates if needed (default: 3)")
-parser$add_argument("--boot_pixels", type = "integer", default = 50, help = "Pixels to sample per bootstrap replicate (default: 50)")
-parser$add_argument("--log2", action = "store_true", help = "Perform log2(x+1) transformation before analysis")
+parser <- OptionParser(option_list = option_list)
+args <- parse_args(parser)
 
-args <- parser$parse_args()
+# Check required arguments
+required_args <- c("mask", "input", "output", "group1", "group2")
+for (arg in required_args) {
+  if (is.null(args[[arg]])) {
+    print_help(parser)
+    stop(paste("Missing required argument:", arg))
+  }
+}
 
 # --- Configuration ---
 mask_file <- args$mask
@@ -41,6 +52,8 @@ min_regions <- args$min_regions
 boot_n <- args$boot_n
 boot_pixels <- args$boot_pixels
 do_log2 <- args$log2
+force_correlation <- args$force_correlation
+perm_n <- args$perm_n
 
 if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
 
@@ -150,37 +163,131 @@ for (i in seq_along(feature_files)) {
     }
 }
 
-# --- 4. Limma Analysis ---
-# Optional log2 transformation to fix large FC values
+# --- 4. Statistical Analysis (3-Tier) ---
+# Tier Detection
+n_g1 <- length(g1_info$indices)
+n_g2 <- length(g2_info$indices)
+min_n <- min(n_g1, n_g2)
+
+is_bootstrapped <- grepl("Bootstrap", g1_info$method) || grepl("Bootstrap", g2_info$method)
+
+# Prepare intensity matrix
 if (do_log2) {
     message("Applying log2 transformation...")
     agg_matrix <- log2(agg_matrix + 1)
-} else {
-    message("Using raw intensities (Log2 transformation disabled).")
 }
 
-groups <- factor(c(rep(paste0("G", g1), n_reps_g1), rep(paste0("G", g2), n_reps_g2)))
+groups <- factor(c(rep(paste0("G", g1), n_g1), rep(paste0("G", g2), n_g2)))
+message("Design levels: ", paste(levels(groups), collapse = ", "))
 design <- model.matrix(~ 0 + groups)
-colnames(design) <- levels(groups) 
-
-# Contrast
-fit <- limma::lmFit(agg_matrix, design)
+colnames(design) <- levels(groups)
 cont_formula <- paste0("G", g1, " - G", g2)
 cont.matrix <- limma::makeContrasts(contrasts = cont_formula, levels = design)
 
-fit2 <- limma::contrasts.fit(fit, cont.matrix)
-fit2 <- limma::eBayes(fit2)
+stat_method <- ""
+
+if (is_bootstrapped) {
+    statistical_method <- "Bootstrapping (N<3 pseudo-replication fallback)"
+    message("Using ", statistical_method)
+    fit <- limma::lmFit(agg_matrix, design)
+    fit2 <- limma::contrasts.fit(fit, cont.matrix)
+    fit2 <- limma::eBayes(fit2)
+} else if (min_n <= 10 && !force_correlation) {
+    statistical_method <- "Standard Limma (Independent samples assumption)"
+    message("Using ", statistical_method)
+    fit <- limma::lmFit(agg_matrix, design)
+    fit2 <- limma::contrasts.fit(fit, cont.matrix)
+    fit2 <- limma::eBayes(fit2)
+} else {
+    statistical_method <- "Correlation Limma (Technical replicate correction)"
+    message("Using ", statistical_method, " with duplicateCorrelation.")
+    # For duplicateCorrelation to work on a single slide, we need to provide a block variable.
+    # However, duplicateCorrelation requires at least 2 levels in the block factor 
+    # to estimate variance components robustly OR it might fail if block is constant.
+    # We will split the regions into artificial blocks (e.g., pairs) to allow estimation.
+    # This is a standard trick to estimate intra-class correlation when multiple regions
+    # are present on one slide.
+    
+    # Create artificial blocks (batches of 10 regions)
+    n_total <- ncol(agg_matrix)
+    block_size <- 5
+    block <- as.factor(rep(1:ceiling(n_total/block_size), each=block_size)[1:n_total])
+    
+    message("Created ", length(unique(block)), " artificial blocks for correlation estimation.")
+    
+    # Wrap in tryCatch to fallback to Tier B if estimation fails
+    fit2 <- tryCatch({
+        dupcor <- limma::duplicateCorrelation(agg_matrix, design, block = block)
+        message("Estimated Intra-Slide Correlation: ", round(dupcor$consensus.correlation, 4))
+        
+        fit <- limma::lmFit(agg_matrix, design, block = block, correlation = dupcor$consensus.correlation)
+        f_fit2 <- limma::contrasts.fit(fit, cont.matrix)
+        limma::eBayes(f_fit2)
+    }, error = function(e) {
+        message("Warning: duplicateCorrelation failed (", e$message, "). Falling back to Standard Limma.")
+        statistical_method <<- "Standard Limma (Fallback from Correlation)"
+        fit <- limma::lmFit(agg_matrix, design)
+        f_fit2 <- limma::contrasts.fit(fit, cont.matrix)
+        limma::eBayes(f_fit2)
+    })
+}
+
 results <- limma::topTable(fit2, number = Inf, adjust.method = "BH", sort.by = "none")
 results$mz <- rownames(results)
+results$statistical_method <- statistical_method
 
-# --- 5. Save Results ---
+# --- 5. Permutation Check (Optional) ---
+if (perm_n > 0 && !is_bootstrapped) {
+    message("Running Permutation Check (", perm_n, " shuffles)...")
+    t_start <- Sys.time()
+    
+    # Pre-calculate observed T-stats
+    obs_t <- fit2$t[,1]
+    n_feat <- nrow(agg_matrix)
+    perm_p <- rep(0, n_feat)
+    
+    # Permutation loop
+    for (p in 1:perm_n) {
+        if (p %% 100 == 0) message("  Permutation ", p, "/", perm_n)
+        
+        # Shuffle labels
+        shuffled_groups <- sample(groups)
+        shuffled_design <- model.matrix(~ 0 + shuffled_groups)
+        colnames(shuffled_design) <- levels(groups)
+        
+        # Fast fit for permutation
+        p_fit <- limma::lmFit(agg_matrix, shuffled_design)
+        p_fit2 <- limma::contrasts.fit(p_fit, cont.matrix)
+        p_fit2 <- limma::eBayes(p_fit2)
+        
+        # Compare T-stats
+        perm_p <- perm_p + (abs(p_fit2$t[,1]) >= abs(obs_t))
+    }
+    
+    results$perm_p <- (perm_p + 1) / (perm_n + 1)
+    t_end <- Sys.time()
+    message("Permutation Complete in ", round(difftime(t_end, t_start, units="secs"), 2), " seconds.")
+} else if (perm_n > 0 && is_bootstrapped) {
+    message("Skipping Permutation Check (Bootstrapping is already sampled).")
+    results$perm_p <- NA_real_
+}
+
+# --- 6. Save Results ---
 out_csv <- file.path(output_dir, "volcano_results.csv")
 readr::write_csv(results, out_csv)
 
-# --- 6. Improved Plotting ---
+# --- 7. Improved Plotting ---
 results$Significance <- "Not Significant"
 results$Significance[results$adj.P.Val < alpha & abs(results$logFC) > lfc_thresh] <- "Significant"
 results$Significance[results$adj.P.Val < alpha & abs(results$logFC) <= lfc_thresh] <- "FDR < Alpha"
+
+# If permutation exists, add a special label for markers that fail the perm-p test
+if ("perm_p" %in% colnames(results)) {
+  results$Significance[results$Significance == "Significant" & results$perm_p >= alpha] <- "Significant (Failed Permutation)"
+  colors <- c("Not Significant" = "grey", "FDR < Alpha" = "orange", "Significant" = "red", "Significant (Failed Permutation)" = "purple")
+} else {
+  colors <- c("Not Significant" = "grey", "FDR < Alpha" = "orange", "Significant" = "red")
+}
 
 # Symmetry logic
 max_abs_lfc <- max(abs(results$logFC), na.rm=TRUE)
@@ -191,10 +298,9 @@ caption_text <- paste(
   "Comparision:", g1, "vs", g2, "<br>",
   "Group", g1, ":", g1_info$method, "<br>",
   "Group", g2, ":", g2_info$method, "<br>",
+  "Method:", statistical_method, "<br>",
   "Alpha:", alpha, "| log2FC Threshold:", lfc_thresh
 )
-
-colors <- c("Not Significant" = "grey", "FDR < Alpha" = "orange", "Significant" = "red")
 
 p <- plotly::plot_ly(data = results, x = ~logFC, y = ~-log10(P.Value),
                      type = 'scatter', mode = 'markers',
@@ -216,7 +322,7 @@ p <- plotly::plot_ly(data = results, x = ~logFC, y = ~-log10(P.Value),
     )
   )
 
-# --- 7. Save Plot (Self-contained) ---
+# --- 8. Save Plot (Self-contained) ---
 # We change the working directory to the output directory to ensure 
 # htmlwidgets/pandoc handles the self-contained embedding correctly 
 # and doesn't leave residual folders.

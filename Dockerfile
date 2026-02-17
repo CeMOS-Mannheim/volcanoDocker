@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y \
 # Install R packages
 # limma is usually included in bioconductor_docker or easily installable via BiocManager
 # plotly, nat, argparse, readr from CRAN
-RUN R -e "BiocManager::install(c('Cardinal', 'EBImage', 'limma', 'plotly', 'nat', 'argparse', 'readr'), ask=FALSE, update=FALSE)"
+RUN R -e "BiocManager::install(c('Cardinal', 'EBImage', 'limma', 'plotly', 'nat', 'optparse', 'readr'), ask=FALSE, update=FALSE)"
 
 # Setup working directory
 WORKDIR /app
