@@ -25,6 +25,7 @@ parser$add_argument("--lfc", type = "double", default = 1.0, help = "Log2 Fold C
 parser$add_argument("--min_regions", type = "integer", default = 3, help = "Min regions to avoid bootstrapping (default: 3)")
 parser$add_argument("--boot_n", type = "integer", default = 3, help = "Number of bootstrap replicates if needed (default: 3)")
 parser$add_argument("--boot_pixels", type = "integer", default = 50, help = "Pixels to sample per bootstrap replicate (default: 50)")
+parser$add_argument("--log2", action = "store_true", help = "Perform log2(x+1) transformation before analysis")
 
 args <- parser$parse_args()
 
@@ -39,6 +40,7 @@ lfc_thresh <- args$lfc
 min_regions <- args$min_regions
 boot_n <- args$boot_n
 boot_pixels <- args$boot_pixels
+do_log2 <- args$log2
 
 if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
 
@@ -149,6 +151,14 @@ for (i in seq_along(feature_files)) {
 }
 
 # --- 4. Limma Analysis ---
+# Optional log2 transformation to fix large FC values
+if (do_log2) {
+    message("Applying log2 transformation...")
+    agg_matrix <- log2(agg_matrix + 1)
+} else {
+    message("Using raw intensities (Log2 transformation disabled).")
+}
+
 groups <- factor(c(rep(paste0("G", g1), n_reps_g1), rep(paste0("G", g2), n_reps_g2)))
 design <- model.matrix(~ 0 + groups)
 colnames(design) <- levels(groups) 
@@ -206,6 +216,19 @@ p <- plotly::plot_ly(data = results, x = ~logFC, y = ~-log10(P.Value),
     )
   )
 
-out_html <- file.path(output_dir, "volcano_plot.html")
-htmlwidgets::saveWidget(p, out_html, selfcontained = TRUE)
+# --- 7. Save Plot (Self-contained) ---
+# We change the working directory to the output directory to ensure 
+# htmlwidgets/pandoc handles the self-contained embedding correctly 
+# and doesn't leave residual folders.
+current_wd <- getwd()
+setwd(output_dir)
+
+htmlwidgets::saveWidget(p, "volcano_plot.html", selfcontained = TRUE)
+
+# Explicitly remove the residual folder if it still exists
+if (dir.exists("volcano_plot_files")) {
+    unlink("volcano_plot_files", recursive = TRUE)
+}
+
+setwd(current_wd)
 message("Analysis Complete. Plot saved.")

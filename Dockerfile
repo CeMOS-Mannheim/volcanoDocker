@@ -6,6 +6,7 @@ RUN apt-get update && apt-get install -y \
     python3 \
     libgl1-mesa-dev \
     libglu1-mesa-dev \
+    pandoc \
     && rm -rf /var/lib/apt/lists/*
 
 # Install R packages
